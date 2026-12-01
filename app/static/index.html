@@ -350,6 +350,8 @@ async function refresh() {
       ['模型运行', String(s.model_runs)],
       ['检测请求', String(s.inspect_requests)],
       ['尺寸', `${s.width}×${s.height}`],
+      ['共享前缀', s.prefix || '—'],
+      ['实例代际', s.generation ? s.generation.slice(0, 8) : '—'],
     ];
     for (const [k, v] of rows) {
       const a = document.createElement('div'); a.textContent = k;

@@ -31,6 +31,7 @@ State machine per slot::
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import threading
 import time
@@ -41,6 +42,11 @@ from multiprocessing import shared_memory
 from typing import Callable, Optional
 
 import numpy as np
+
+from .ownership import PrefixLease
+from .ownership import PrefixInUseError as PrefixInUseError  # re-export for callers/tests
+
+logger = logging.getLogger("app.slots")
 
 STATUS_FREE = "free"
 STATUS_RESERVED = "reserved"
@@ -53,10 +59,14 @@ class SlotsExhausted(RuntimeError):
 
 
 def _create_segment(name: str, size: int) -> shared_memory.SharedMemory:
-    """Create a fresh segment, clearing a stale leftover from a crashed run.
+    """Create a fresh named segment with ``O_CREAT|O_EXCL``.
 
-    POSIX ``/dev/shm`` entries outlive a killed process; without this, a
-    restart would fail with ``FileExistsError``.
+    Names are generation-stamped by :class:`PrefixLease` and the prefix lock
+    plus takeover sweep guarantee no live owner (and no same-generation
+    leftover) exists at this point.  The ``FileExistsError`` branch is only a
+    defensive retry for a stale same-name entry from a failed in-process
+    startup; it must never unlink a segment owned by a running peer -- that
+    case is rejected earlier by the prefix lock.
     """
     try:
         return shared_memory.SharedMemory(name=name, create=True, size=size)
@@ -152,15 +162,48 @@ class SlotManager:
         self._closed = False
         self._generation = 0
         self._events: deque[dict] = deque(maxlen=200)
+        self._lease: Optional[PrefixLease] = None
+
+        # Acquire the prefix ownership lock FIRST.  If another live service
+        # owns this prefix this raises PrefixInUseError before any segment is
+        # touched; the caller (FastAPI lifespan) must log and exit non-zero.
+        self._lease = PrefixLease.acquire(self.prefix, capacity=capacity)
+        self.prefix = self._lease.prefix  # normalized (safe) form
+        if self._lease.removed_residual:
+            logger.warning(
+                "prefix %s generation %s took over %d residual shm segment(s): %s",
+                self.prefix,
+                self._lease.generation,
+                len(self._lease.removed_residual),
+                ", ".join(self._lease.removed_residual),
+            )
+            with self._lock:
+                self._event(
+                    "prefix_takeover",
+                    prefix=self.prefix,
+                    generation=self._lease.generation,
+                    removed=list(self._lease.removed_residual),
+                )
 
         created: list[Slot] = []
         try:
             for index in range(capacity):
-                name = f"{self.prefix}-{index}"
+                # Generation-stamped names make this startup's segments
+                # distinct from every previous (possibly still-cleaning-up)
+                # instance's names, so a late old-instance unlink cannot hit
+                # the masks published here.
+                name = self._lease.segment_name(index)
                 shm = _create_segment(name, self.byte_size)
                 slot = Slot(index=index, shm=shm, size=self.byte_size)
                 created.append(slot)
                 self._slots.append(slot)
+                with self._lock:
+                    self._event(
+                        "slots_created",
+                        slot=index,
+                        shm_name=name,
+                        generation=self._lease.generation,
+                    )
         except Exception:
             for slot in created:
                 try:
@@ -168,6 +211,8 @@ class SlotManager:
                     slot.shm.unlink()
                 except Exception:
                     pass
+            self._lease.close()
+            self._lease = None
             raise
 
     # -- helpers -------------------------------------------------------
@@ -493,7 +538,27 @@ class SlotManager:
                 "capacity": self.capacity,
                 "free": sum(1 for s in self._slots if s.status == STATUS_FREE),
                 "slots": slots,
+                "prefix": self.prefix,
+                "generation": self._lease.generation if self._lease is not None else None,
+                "owner_pid": os.getpid(),
+                "shm_names": [slot.shm.name for slot in self._slots],
+                "residual_removed_on_start": list(
+                    self._lease.removed_residual if self._lease is not None else []
+                ),
             }
+
+    def ownership(self) -> dict:
+        """Public ownership/coordination diagnostic for ``/api/state``."""
+        return {
+            "prefix": self.prefix,
+            "generation": self._lease.generation if self._lease is not None else None,
+            "owner_pid": os.getpid(),
+            "lock_file": self._lease.path if self._lease is not None else None,
+            "shm_names": [slot.shm.name for slot in self._slots],
+            "residual_removed_on_start": list(
+                self._lease.removed_residual if self._lease is not None else []
+            ),
+        }
 
     def close(self) -> None:
         with self._lock:
@@ -510,6 +575,11 @@ class SlotManager:
                         pass
             self._slots.clear()
             self._by_result.clear()
+            if self._lease is not None:
+                # Releasing the flock lets a restart with the same prefix
+                # take over immediately; the lock file path stays on disk.
+                self._lease.close()
+                self._lease = None
 
     def _claim_view(self, slot: Slot, token: str) -> Claim:
         return Claim(

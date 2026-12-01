@@ -2,8 +2,19 @@ name: gsb-demo
 
 # The API and the reviewer share the API container's IPC namespace.  POSIX
 # shared memory lives in /dev/shm, which is attached to that namespace, so the
-# reviewer sees /dev/shm/gsbmask-0 and /dev/shm/gsbmask-1.  (On a bare host,
-# both processes simply share /dev/shm already.)
+# reviewer sees the API's generation-stamped segments
+# (/dev/shm/gsbmask-g<generation>-0/1; the exact names come from each claim).
+#
+# Same-prefix startup coordination:
+#   * the API holds an exclusive flock on /dev/shm/gsbmask.owner.lock for its
+#     whole lifetime; a second API started with MASK_SHM_PREFIX=gsbmask (for
+#     example the duty operator's extra instance on another port) fails fast
+#     with [SHM_PREFIX_CONFLICT] and exits with code 3, without touching the
+#     running service's segments;
+#   * after a crash (SIGKILL) the flock is released by the kernel; the next
+#     same-prefix start sweeps residual segments and mints a fresh generation,
+#     so a late unlink from the dead instance's cleanup can never remove the
+#     new generation's masks.
 services:
   api:
     build: .
@@ -36,6 +47,8 @@ services:
         condition: service_healthy
     environment:
       API_BASE_URL: "http://api:8000"
+      # The reviewer does not open fixed prefix names: the claim response carries
+      # the exact generation-stamped shm_name.  The prefix is kept for parity.
       MASK_SHM_PREFIX: "gsbmask"
     ipc: "service:api"
     command:
@@ -49,3 +62,37 @@ services:
       - --delay-ms
       - "200"
     restart: unless-stopped
+
+  # Optional conflict drill (NOT started by plain `docker compose up`):
+  # a second API with the SAME prefix, sharing api's IPC/shm namespace, on a
+  # different published port.  It must log [SHM_PREFIX_CONFLICT] and exit
+  # non-zero while the real api + reviewer keep working.
+  #
+  #   docker compose up --build -d            # starts api + reviewer
+  #   docker compose --profile conflict run --rm api-conflict
+  #   docker compose logs --tail=50 api       # original service unaffected
+  api-conflict:
+    image: gsb-demo-api:local
+    profiles: ["conflict"]
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      MASK_WIDTH: "64"
+      MASK_HEIGHT: "64"
+      MASK_TTL_SECONDS: "8"
+      MASK_SLOT_CAPACITY: "2"
+      MASK_SHM_PREFIX: "gsbmask"
+      SLOT_SWEEP_INTERVAL: "0.25"
+      CLAIM_IDLE_TIMEOUT_SECONDS: "300"
+    ipc: "service:api"
+    ports:
+      - "8001:8000"
+    restart: "no"
+    command:
+      - uvicorn
+      - app.main:app
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8000"

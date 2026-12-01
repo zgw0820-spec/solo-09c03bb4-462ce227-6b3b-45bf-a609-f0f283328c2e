@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -23,7 +24,10 @@ from fastapi.staticfiles import StaticFiles
 from . import model as default_model
 from .config import Settings
 from .imaging import ImageRejected, load_grayscale_png
+from .ownership import PrefixInUseError
 from .slots import ClaimRejected, SlotManager, SlotsExhausted
+
+logger = logging.getLogger("app.main")
 
 MAX_DELAY_MS = 5000
 MIN_CHUNK = 256
@@ -39,14 +43,22 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        slots = SlotManager(
-            width=settings.width,
-            height=settings.height,
-            capacity=settings.capacity,
-            prefix=settings.shm_prefix,
-            clock=clock,
-            claim_idle_timeout=settings.claim_idle_timeout,
-        )
+        try:
+            slots = SlotManager(
+                width=settings.width,
+                height=settings.height,
+                capacity=settings.capacity,
+                prefix=settings.shm_prefix,
+                clock=clock,
+                claim_idle_timeout=settings.claim_idle_timeout,
+            )
+        except PrefixInUseError as exc:
+            # Same-prefix second instance in the shared shm namespace: the
+            # lease already refused before touching any segment.  Log the
+            # reason loudly and re-raise so uvicorn aborts startup and exits
+            # non-zero (STARTUP_FAILURE=3).  The owning service is unaffected.
+            logger.error("%s", exc)
+            raise
         app.state.slots = slots
         app.state.settings = settings
         app.state.model = model
